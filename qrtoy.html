@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>qrToy</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Optional: load Noto Sans for the status overlay -->
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans", sans-serif; background: #000; }
+
+    .app {
+      position: fixed; inset: 0; overflow: hidden;
+      background: #000;
+    }
+    /* Video layer */
+    #video {
+      position: absolute; inset: 0;
+      width: 100vw; height: 100vh;
+      object-fit: cover; background: #000;
+      z-index: 0;
+    }
+    /* Canvas overlay for drawings */
+    #overlay {
+      position: absolute; inset: 0;
+      width: 100vw; height: 100vh;
+      pointer-events: none;
+      z-index: 1;
+      background: rgba(255, 0, 0, 0.05);
+    }
+
+    /* Top bar with camera buttons */
+    .topbar {
+      position: absolute; left: 0; right: 0; top: 0;
+      display: flex; gap: 8px; padding: 10px;
+      justify-content: center; align-items: center;
+      backdrop-filter: blur(6px);
+    }
+    .cam-btn {
+      appearance: none;
+      border: 1px solid #ffffff55;
+      background: #00000066;
+      color: #fff; padding: 8px 12px; border-radius: 999px;
+      font-size: 14px; cursor: pointer;
+    }
+    .cam-btn.active {
+      border-color: #ff6ad5; /* pink accent when active */
+      box-shadow: 0 0 0 2px #ff6ad544 inset;
+    }
+
+    /* Bottom status overlay */
+    .status {
+      position: absolute; left: 12px; right: 12px; bottom: 10px;
+      color: #ff9b00; /* orange */
+      font-family: "Noto Sans", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 32pt; line-height: 1.15;
+      text-shadow: 0 2px 6px rgba(0,0,0,.7), 0 0 2px rgba(0,0,0,.8);
+      white-space: pre-wrap; /* allow multi-line */
+      user-select: text;
+      pointer-events: none; /* float above, ignore clicks */
+    }
+
+    .hint {
+      position: absolute; right: 10px; bottom: 10px;
+      font-size: 12px; color: #fff; opacity: .6;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="topbar" id="topbar"></div>
+    <div class="status" id="status">qrToy ready. Choose a camera above.</div>
+    <div class="hint">Needs HTTPS or localhost • Works best in Chromium</div>
+  </div>
+
+  <script>
+    // --- Elements
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const topbar = document.getElementById('topbar');
+    const statusEl = document.getElementById('status');
+    const ctx = overlay.getContext('2d');
+
+    // --- State
+    let devices = [];
+    let currentStream = null;
+    let currentDeviceId = null;
+    let detector = null;
+    let scanning = false;
+    let rafId = null;
+
+    // --- Utilities
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const setStatus = (s) => { statusEl.textContent = s; };
+
+    function fitCanvasToVideo() {
+      // Match canvas pixel size to displayed CSS size
+      const w = overlay.clientWidth;
+      const h = overlay.clientHeight;
+      if (overlay.width !== w || overlay.height !== h) {
+        overlay.width = w; overlay.height = h;
+      }
+    }
+
+    function stopStream() {
+      scanning = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+      if (currentStream) {
+        currentStream.getTracks().forEach(t => t.stop());
+        currentStream = null;
+      }
+    }
+
+    function button(label, title) {
+      const b = document.createElement('button');
+      b.className = 'cam-btn';
+      b.textContent = label;
+      if (title) b.title = title;
+      return b;
+    }
+
+    function clearButtons() { topbar.innerHTML = ''; }
+
+    function markActive(deviceId) {
+      Array.from(topbar.children).forEach((btn, i) => {
+        const id = btn.dataset.deviceId;
+        btn.classList.toggle('active', id === deviceId);
+      });
+    }
+
+    async function refreshDeviceLabelsAfterPermission() {
+      // After starting camera, labels become available; refresh tooltips
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const cams = all.filter(d => d.kind === 'videoinput');
+      cams.forEach((d, i) => {
+        const btn = topbar.children[i];
+        if (btn) btn.title = d.label || `Camera ${i+1}`;
+      });
+    }
+
+    async function listCameras() {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      devices = all.filter(d => d.kind === 'videoinput');
+      clearButtons();
+      devices.forEach((d, i) => {
+        const b = button(String(i+1), d.label || '');
+        b.dataset.deviceId = d.deviceId;
+        b.addEventListener('click', () => useCamera(d.deviceId));
+        topbar.appendChild(b);
+      });
+      if (devices.length === 0) {
+        setStatus('No cameras found.');
+      }
+    }
+
+    async function useCamera(deviceId) {
+      try {
+        stopStream();
+        setStatus('Opening camera…');
+        let constraints = {
+          video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'environment' },
+          audio: false
+        };
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (err) {
+          if (err.name === 'OverconstrainedError') {
+            // Retry without deviceId to trigger permission prompt
+            constraints = { video: { facingMode: 'environment' }, audio: false };
+            stream = await navigator.mediaDevices.getUserMedia(constraints);
+          } else {
+            throw err;
+          }
+        }
+        currentStream = stream;
+        currentDeviceId = deviceId;
+        video.srcObject = stream;
+        await video.play();
+        fitCanvasToVideo();
+        setStatus('Camera started. Scanning for QR codes…');
+        markActive(deviceId);
+        // Once we have permission, refresh tooltips with actual labels
+        refreshDeviceLabelsAfterPermission();
+
+        // Start scanning if supported
+        if (!('BarcodeDetector' in window)) {
+          setStatus('BarcodeDetector not supported in this browser.');
+          return;
+        }
+        detector = new BarcodeDetector({ formats: ['qr_code'] });
+        scanning = true;
+        loop();
+      } catch (err) {
+        console.error(err);
+        setStatus('Error opening camera: ' + err);
+      }
+    }
+
+    function drawPolygon(points, style) {
+      if (!points || points.length < 3) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+      ctx.closePath();
+
+      ctx.lineWidth = style.lineWidth || 3;
+      ctx.strokeStyle = style.stroke || 'magenta';
+      ctx.stroke();
+
+      if (style.fill) {
+        ctx.globalAlpha = 1.0;
+        ctx.fillStyle = style.fill;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function translatePoints(points, dx, dy) {
+      return points.map(p => ({ x: p.x + dx, y: p.y + dy }));
+    }
+
+    function toScreenSpace(cornerPoints) {
+      // Convert from video’s intrinsic resolution to displayed canvas coordinates
+      const videoW = video.videoWidth;
+      const videoH = video.videoHeight;
+      const displayW = overlay.width;
+      const displayH = overlay.height;
+
+      // Determine how the video is scaled within its box (object-fit: cover)
+      const videoRatio = videoW / videoH;
+      const displayRatio = displayW / displayH;
+      let scale, offsetX = 0, offsetY = 0;
+
+      if (videoRatio > displayRatio) {
+        // video is wider than display → top/bottom fully filled, sides cropped
+        scale = displayH / videoH;
+        offsetX = (displayW - videoW * scale) / 2;
+      } else {
+        // video is taller → sides fully filled, top/bottom cropped
+        scale = displayW / videoW;
+        offsetY = (displayH - videoH * scale) / 2;
+      }
+
+      return cornerPoints.map(p => ({
+        x: p.x * scale + offsetX,
+        y: p.y * scale + offsetY
+      }));
+    }
+
+    function extractLatLonFromGoogleMaps(u) {
+      try {
+        const url = new URL(u);
+        const host = url.hostname;
+        const isMaps = /(^|\.)google\.(com|[a-z.]+)$/.test(host) && url.pathname.startsWith('/maps');
+        const isMapsDirect = host === 'maps.google.com' || host === 'maps.google.de' || host === 'maps.google.co.uk';
+        const isAppShort = host === 'maps.app.goo.gl';
+
+        if (isAppShort) {
+          // Short links don’t expose lat/lon directly (need network to resolve).
+          return null;
+        }
+
+        // Pattern 1: @lat,lon,zoom in path
+        // e.g., https://www.google.com/maps/@48.1371,11.5754,15z
+        const atMatch = url.pathname.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),/);
+        if (atMatch) {
+          return { lat: parseFloat(atMatch[1]), lon: parseFloat(atMatch[2]) };
+        }
+
+        // Pattern 2: query params q=lat,lon or query=lat,lon
+        const q = url.searchParams.get('q') || url.searchParams.get('query');
+        if (q) {
+          const m = q.trim().match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+          if (m) return { lat: parseFloat(m[1]), lon: parseFloat(m[2]) };
+        }
+
+        // Pattern 3: place/.../@lat,lon,...
+        const pathAt = url.pathname.match(/\/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),/);
+        if (pathAt) {
+          return { lat: parseFloat(pathAt[1]), lon: parseFloat(pathAt[2]) };
+        }
+
+        // No obvious coordinates found
+        if (isMaps || isMapsDirect) return null;
+        return null;
+      } catch {
+        return null;
+      }
+    }
+
+    function formatLatLon(ll) {
+      return `${ll.lat.toFixed(6)}, ${ll.lon.toFixed(6)}`;
+    }
+
+    async function loop() {
+      if (!scanning) return;
+      fitCanvasToVideo();
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+      try {
+        const results = await detector.detect(video);
+        if (results && results.length) {
+          const r = results[0];
+          const raw = (r.rawValue || '').trim();
+
+          // Prefer cornerPoints; if missing, synthesize from boundingBox
+          let points = r.cornerPoints && r.cornerPoints.length
+            ? toScreenSpace(r.cornerPoints)
+            : [
+                { x: r.boundingBox.x, y: r.boundingBox.y },
+                { x: r.boundingBox.x + r.boundingBox.width, y: r.boundingBox.y },
+                { x: r.boundingBox.x + r.boundingBox.width, y: r.boundingBox.y + r.boundingBox.height },
+                { x: r.boundingBox.x, y: r.boundingBox.y + r.boundingBox.height },
+              ];
+
+          // Debug: print raw and scaled points and bounding box
+          console.log('Raw cornerPoints:', r.cornerPoints);
+          console.log('Scaled toScreenSpace:', points);
+          console.log('BoundingBox:', r.boundingBox);
+
+          // Debug marker at first corner
+          ctx.fillStyle = 'red';
+          ctx.fillRect(points[0].x - 5, points[0].y - 5, 10, 10);
+
+          // Draw pink overlay over QR
+          drawPolygon(points, { fill: 'rgba(255, 0, 255, 0.6)', stroke: '#ffffff', lineWidth: 5 });
+
+          // Draw same-shape green overlay shifted 100px down (screen space)
+          const shifted = translatePoints(points, 0, 100);
+          drawPolygon(shifted, { fill: 'rgba(0,255,0,0.4)', stroke: '#ffffff', lineWidth: 4 });
+
+          // Status text: show decoded value; if Google Maps URL, only lat/lon
+          let statusText = '';
+          if (raw) {
+            let toShow = raw;
+            try {
+              const u = new URL(raw);
+              const isHttp = u.protocol === 'http:' || u.protocol === 'https:';
+              if (isHttp) {
+                const ll = extractLatLonFromGoogleMaps(raw);
+                if (ll) toShow = `Maps lat,lon: ${formatLatLon(ll)}`;
+              }
+            } catch { /* not a URL; keep raw */ }
+            statusText = toShow;
+            if (navigator.vibrate) navigator.vibrate(20);
+          } else {
+            statusText = 'QR detected (unreadable).';
+          }
+          setStatus(statusText);
+        }
+      } catch (err) {
+        // Some browsers may throw intermittently; keep going
+        // console.debug('detect error', err);
+      }
+
+      rafId = requestAnimationFrame(loop);
+    }
+
+    // --- Init
+    (async function init() {
+      // Build camera buttons (labels may be empty until permission is granted)
+      await listCameras();
+
+      // If no labels yet, request a silent permission by starting default cam when clicking a button.
+      // Users choose a camera; after first start we refresh labels.
+
+      // Auto-resize canvas on window changes
+      window.addEventListener('resize', fitCanvasToVideo);
+
+      // Stop camera when page hidden
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) stopStream();
+      });
+      window.addEventListener('beforeunload', stopStream);
+
+      // If only one camera, auto-start it for convenience
+      if (devices.length === 1) {
+        useCamera(devices[0].deviceId);
+      }
+    })();
+  </script>
+</body>
+</html>
